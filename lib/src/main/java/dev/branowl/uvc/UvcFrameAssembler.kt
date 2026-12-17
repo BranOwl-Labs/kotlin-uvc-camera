@@ -20,6 +20,17 @@ class UvcFrameAssembler(
     private var lastFid = -1
     private var corrupted = false
 
+    var assembledCount: Long = 0L
+        private set
+    var droppedErrCount: Long = 0L
+        private set
+    var droppedIncompleteCount: Long = 0L
+        private set
+    var droppedOverflowCount: Long = 0L
+        private set
+    var lastDroppedFrameBytes: Int = 0
+        private set
+
     fun reset() {
         length = 0
         lastFid = -1
@@ -54,6 +65,7 @@ class UvcFrameAssembler(
         lastFid = fid
 
         if (err) {
+            if (!corrupted) droppedErrCount++
             corrupted = true
             length = 0
             return
@@ -62,6 +74,7 @@ class UvcFrameAssembler(
         val payloadLen = packetLength - headerLen
         if (payloadLen > 0 && !corrupted) {
             if (length + payloadLen > maxFrameBytes) {
+                droppedOverflowCount++
                 corrupted = true
                 length = 0
             } else {
@@ -96,13 +109,21 @@ class UvcFrameAssembler(
         when (format) {
             UvcPixelFormat.MJPEG -> {
                 if (isCompleteMjpeg(buf, length)) {
+                    assembledCount++
                     onCompleteFrame(buf, length)
+                } else {
+                    droppedIncompleteCount++
+                    lastDroppedFrameBytes = length
                 }
             }
             UvcPixelFormat.YUYV -> {
                 val expectedBytes = width * height * 2
                 if (expectedBytes > 0 && length >= expectedBytes) {
+                    assembledCount++
                     onCompleteFrame(buf, expectedBytes)
+                } else {
+                    droppedIncompleteCount++
+                    lastDroppedFrameBytes = length
                 }
             }
         }

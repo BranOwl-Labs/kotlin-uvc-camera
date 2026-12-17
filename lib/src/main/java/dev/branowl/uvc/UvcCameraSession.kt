@@ -12,18 +12,44 @@ import dev.branowl.usb.iso.UsbIsoInStream
 import java.io.Closeable
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import kotlin.concurrent.thread
 
+/** Live per-second performance diagnostics for tuning and debugging UVC camera hardware. */
+data class UvcSessionStats(
+    val format: UvcPixelFormat,
+    val width: Int,
+    val height: Int,
+    val transferType: UvcTransferType,
+    val altSetting: Int,
+    val effectiveMaxPacketSize: Int,
+    val reapedUrbs: Long,
+    val completedPackets: Long,
+    val errorPackets: Long,
+    val zeroLenPackets: Long,
+    val lastErrno: Int,
+    val assembledFrames: Long,
+    val droppedIncompleteFrames: Long,
+    val droppedErrFrames: Long,
+    val lastDroppedFrameBytes: Int,
+    val overwrittenMailboxFrames: Long,
+    val decodedFrames: Long,
+    val decodeNullFrames: Long,
+    val lastDecodeMs: Float,
+    val lastDeliverMs: Float,
+)
+
 /**
  * Pure-Kotlin Android USB UVC camera streaming session powered by `dev.branowl:android-usb-iso`.
  *
- * Uses a 2-thread producer/consumer pipeline:
+ * Uses a 2-thread producer/consumer pipeline with a zero-allocation reusable frame buffer pool:
  *  - Thread 1 (urgent priority): reads ISO batches (or Bulk transfers), strips UVC headers,
  *    and publishes complete frames into a 1-slot conflating mailbox (`< 0.2 ms`), ensuring
- *    JPEG decoding never starves the 16 ms Linux xHCI ISO URB ring.
+ *    JPEG decoding never starves the Linux xHCI ISO URB ring.
  *  - Thread 2 (decoder): decodes the latest complete frame (MJPEG + missing-DHT fix or YUYV)
  *    into `ARGB_8888` [Bitmap]s and invokes `onFrame`.
  */
@@ -32,21 +58,31 @@ class UvcCameraSession(
     private val device: UsbDevice,
     private val preferredResolutions: List<Pair<Int, Int>> = DEFAULT_PREFERRED_RESOLUTIONS,
     private val preferredFormats: List<UvcPixelFormat> = listOf(UvcPixelFormat.MJPEG, UvcPixelFormat.YUYV),
+    private val packetsPerUrb: Int = DEFAULT_PACKETS_PER_URB,
+    private val numUrbs: Int = DEFAULT_NUM_URBS,
     private val onFrame: (Bitmap) -> Unit,
+    private val onStats: ((UvcSessionStats) -> Unit)? = null,
     private val onError: (Throwable) -> Unit = {},
 ) : Closeable {
 
-    private data class LatestFrameBox(
-        val bytes: ByteArray,
-        val length: Int,
-        val format: UvcPixelFormat,
-        val width: Int,
-        val height: Int,
+    private class PooledFrameBox(
+        var bytes: ByteArray,
+        var length: Int = 0,
+        var format: UvcPixelFormat = UvcPixelFormat.MJPEG,
+        var width: Int = 0,
+        var height: Int = 0,
     )
 
     private val running = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
-    private val latestFrame = AtomicReference<LatestFrameBox?>(null)
+    private val latestFrame = AtomicReference<PooledFrameBox?>(null)
+    private val freePool = ConcurrentLinkedQueue<PooledFrameBox>()
+
+    private val overwrittenMailboxFrames = AtomicLong(0L)
+    private val decodedFrames = AtomicLong(0L)
+    private val decodeNullFrames = AtomicLong(0L)
+    @Volatile private var lastDecodeMs: Float = 0f
+    @Volatile private var lastDeliverMs: Float = 0f
 
     @Volatile private var connection: UsbDeviceConnection? = null
     @Volatile private var claimedVsInterface: UsbInterface? = null
@@ -100,6 +136,8 @@ class UvcCameraSession(
                         altSetting = negotiated.altSetting.altSetting,
                         endpointAddress = negotiated.altSetting.endpointAddress,
                         maxPacketSize = negotiated.altSetting.effectiveMaxPacketSize,
+                        packetsPerUrb = packetsPerUrb,
+                        numUrbs = numUrbs,
                     )
                     try {
                         stream.start()
@@ -153,24 +191,63 @@ class UvcCameraSession(
             height = negotiated.frame.height,
         )
         val publishFrame: (ByteArray, Int) -> Unit = { bytes, len ->
-            // Copy exact frame bytes into conflated 1-slot mailbox so reader never stalls.
-            latestFrame.set(
-                LatestFrameBox(
-                    bytes = bytes.copyOf(len),
-                    length = len,
+            // Zero-alloc pooled swap into conflated 1-slot mailbox so reader never triggers GC pauses.
+            val box = freePool.poll() ?: PooledFrameBox(ByteArray(len.coerceAtLeast(65_536)))
+            if (box.bytes.size < len) {
+                box.bytes = ByteArray(len)
+            }
+            System.arraycopy(bytes, 0, box.bytes, 0, len)
+            box.length = len
+            box.format = negotiated.frame.format
+            box.width = negotiated.frame.width
+            box.height = negotiated.frame.height
+            val replaced = latestFrame.getAndSet(box)
+            if (replaced != null) {
+                overwrittenMailboxFrames.incrementAndGet()
+                freePool.offer(replaced)
+            }
+            LockSupport.unpark(decThread)
+        }
+
+        var nextStatsNs = System.nanoTime() + 1_000_000_000L
+        fun maybeEmitStats() {
+            val cb = onStats ?: return
+            val now = System.nanoTime()
+            if (now < nextStatsNs) return
+            nextStatsNs = now + 1_000_000_000L
+            val isoStats = iso?.getStats()
+            cb(
+                UvcSessionStats(
                     format = negotiated.frame.format,
                     width = negotiated.frame.width,
                     height = negotiated.frame.height,
+                    transferType = negotiated.altSetting.transferType,
+                    altSetting = negotiated.altSetting.altSetting,
+                    effectiveMaxPacketSize = negotiated.altSetting.effectiveMaxPacketSize,
+                    reapedUrbs = isoStats?.reapedUrbs ?: 0L,
+                    completedPackets = isoStats?.completedPackets ?: 0L,
+                    errorPackets = isoStats?.errorPackets ?: 0L,
+                    zeroLenPackets = isoStats?.zeroLenPackets ?: 0L,
+                    lastErrno = isoStats?.lastErrno ?: 0,
+                    assembledFrames = assembler.assembledCount,
+                    droppedIncompleteFrames = assembler.droppedIncompleteCount,
+                    droppedErrFrames = assembler.droppedErrCount,
+                    lastDroppedFrameBytes = assembler.lastDroppedFrameBytes,
+                    overwrittenMailboxFrames = overwrittenMailboxFrames.get(),
+                    decodedFrames = decodedFrames.get(),
+                    decodeNullFrames = decodeNullFrames.get(),
+                    lastDecodeMs = lastDecodeMs,
+                    lastDeliverMs = lastDeliverMs,
                 ),
             )
-            LockSupport.unpark(decThread)
         }
 
         try {
             if (iso != null) {
                 val maxPkt = negotiated.altSetting.effectiveMaxPacketSize
-                val dataBuf = ByteBuffer.allocateDirect(maxPkt * UsbIsoInStream.DEFAULT_PACKETS_PER_URB)
-                val meta = IntArray(UsbIsoInStream.DEFAULT_PACKETS_PER_URB * 2)
+                val batchCap = packetsPerUrb.coerceIn(1, 32)
+                val dataBuf = ByteBuffer.allocateDirect(maxPkt * batchCap)
+                val meta = IntArray(batchCap * 2)
                 while (running.get()) {
                     val count = iso.readBatch(dataBuf, meta, timeoutMs = 250)
                     if (count < 0) break
@@ -179,6 +256,7 @@ class UvcCameraSession(
                         val len = meta[i * 2 + 1]
                         assembler.feedPacket(dataBuf, off, len, publishFrame)
                     }
+                    maybeEmitStats()
                 }
             } else {
                 val bulkEp = findBulkInEndpoint(device, negotiated.altSetting)
@@ -191,6 +269,7 @@ class UvcCameraSession(
                     } else if (read < 0 && !running.get()) {
                         break
                     }
+                    maybeEmitStats()
                 }
             }
         } catch (t: Throwable) {
@@ -209,6 +288,7 @@ class UvcCameraSession(
                 continue
             }
             try {
+                val t0 = System.nanoTime()
                 val bmp = when (box.format) {
                     UvcPixelFormat.MJPEG -> UvcFrameDecoder.decodeMjpegToBitmap(box.bytes, box.length)
                     UvcPixelFormat.YUYV -> {
@@ -219,11 +299,19 @@ class UvcCameraSession(
                         UvcFrameDecoder.decodeYuyvToBitmap(box.bytes, box.width, box.height, reusablePixels)
                     }
                 }
+                val t1 = System.nanoTime()
+                lastDecodeMs = (t1 - t0) / 1_000_000f
                 if (bmp != null && running.get()) {
+                    decodedFrames.incrementAndGet()
                     onFrame(bmp)
+                    lastDeliverMs = (System.nanoTime() - t1) / 1_000_000f
+                } else if (bmp == null) {
+                    decodeNullFrames.incrementAndGet()
                 }
             } catch (t: Throwable) {
                 if (running.get()) onError(t)
+            } finally {
+                if (freePool.size < 4) freePool.offer(box)
             }
         }
     }
@@ -248,6 +336,7 @@ class UvcCameraSession(
         readerThread = null
         decoderThread = null
         latestFrame.set(null)
+        freePool.clear()
 
         // 3. Release USB interface and close connection.
         val conn = connection
@@ -305,6 +394,9 @@ class UvcCameraSession(
     }
 
     companion object {
+        const val DEFAULT_PACKETS_PER_URB: Int = 32
+        const val DEFAULT_NUM_URBS: Int = 16
+
         val DEFAULT_PREFERRED_RESOLUTIONS: List<Pair<Int, Int>> = listOf(
             640 to 480,
             320 to 240,
