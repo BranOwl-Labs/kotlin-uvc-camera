@@ -108,9 +108,10 @@ class UvcFrameAssembler(
         if (corrupted || length <= 0) return
         when (format) {
             UvcPixelFormat.MJPEG -> {
-                if (isCompleteMjpeg(buf, length)) {
+                val mjpegEnd = findMjpegEnd(buf, length)
+                if (mjpegEnd > 0) {
                     assembledCount++
-                    onCompleteFrame(buf, length)
+                    onCompleteFrame(buf, mjpegEnd)
                 } else {
                     droppedIncompleteCount++
                     lastDroppedFrameBytes = length
@@ -143,18 +144,35 @@ class UvcFrameAssembler(
     companion object {
         const val DEFAULT_MAX_FRAME_BYTES: Int = 2 * 1024 * 1024
 
-        /** Checks that the assembled MJPEG frame starts with SOI (`FF D8`) and ends with EOI (`FF D9`). */
-        fun isCompleteMjpeg(data: ByteArray, len: Int): Boolean {
-            if (len < 4) return false
-            if ((data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8) return false
-            // Scan backwards a few trailing bytes in case the camera appends 0x00/0xFF padding after EOI.
-            val scanFloor = (len - 16).coerceAtLeast(2)
+        /**
+         * Validates that the assembled MJPEG frame starts with SOI (`FF D8`) and locates the
+         * end index right after EOI (`FF D9`), tolerating large DMA/sector trailing padding
+         * (many USB webcams pad MJPEG frames to 512 B / 1024 B / 4096 B boundaries with `0x00`).
+         * Returns `-1` if SOI or EOI is missing.
+         */
+        fun findMjpegEnd(data: ByteArray, len: Int): Int {
+            if (len < 4) return -1
+            if ((data[0].toInt() and 0xFF) != 0xFF || (data[1].toInt() and 0xFF) != 0xD8) return -1
+            // First skip any arbitrary run of trailing 0x00 or 0xFF DMA padding bytes.
+            var end = len - 1
+            while (end >= 3 && ((data[end].toInt() and 0xFF) == 0x00 || (data[end].toInt() and 0xFF) == 0xFF)) {
+                end--
+            }
+            // Fast path: EOI immediately precedes trailing zero/0xFF padding.
+            if (end >= 3 && (data[end - 1].toInt() and 0xFF) == 0xFF && (data[end].toInt() and 0xFF) == 0xD9) {
+                return end + 1
+            }
+            // Fallback scan backwards up to 4096 bytes in case the camera appends non-zero metadata after EOI.
+            val scanFloor = (len - 4096).coerceAtLeast(2)
             for (i in (len - 2) downTo scanFloor) {
                 if ((data[i].toInt() and 0xFF) == 0xFF && (data[i + 1].toInt() and 0xFF) == 0xD9) {
-                    return true
+                    return i + 2
                 }
             }
-            return false
+            return -1
         }
+
+        /** Checks that the assembled MJPEG frame starts with SOI (`FF D8`) and contains EOI (`FF D9`). */
+        fun isCompleteMjpeg(data: ByteArray, len: Int): Boolean = findMjpegEnd(data, len) > 0
     }
 }

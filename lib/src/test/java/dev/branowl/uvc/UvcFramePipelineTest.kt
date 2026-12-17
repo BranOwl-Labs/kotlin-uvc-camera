@@ -27,14 +27,33 @@ class UvcFramePipelineTest {
         assertEquals(1, emitted.size)
         assertEquals(7, emitted[0].size)
 
-        // 3. Corrupted frame (ERR bit 0x40 set) -> must be discarded even when EOF arrives
-        assembler.feedPacket(byteArrayOf(2, 0x00, 0xFF.toByte(), 0xD8.toByte())) { b, len ->
+        // 3. 512-byte sector-padded MJPEG frame (e.g., 300 bytes of trailing 0x00 after FF D9) -> must pass & trim!
+        val paddedPayload = ByteArray(512)
+        paddedPayload[0] = 0xFF.toByte()
+        paddedPayload[1] = 0xD8.toByte()
+        paddedPayload[2] = 0xFF.toByte()
+        paddedPayload[3] = 0xDA.toByte()
+        paddedPayload[200] = 0xFF.toByte()
+        paddedPayload[201] = 0xD9.toByte()
+        val paddedPkt = ByteArray(2 + paddedPayload.size).also {
+            it[0] = 2
+            it[1] = 0x02 // FID=0, EOF=1
+            System.arraycopy(paddedPayload, 0, it, 2, paddedPayload.size)
+        }
+        assembler.feedPacket(paddedPkt) { b, len ->
             emitted.add(b.copyOf(len))
         }
-        assembler.feedPacket(byteArrayOf(2, 0x42, 0xFF.toByte(), 0xD9.toByte())) { b, len ->
+        assertEquals(2, emitted.size)
+        assertEquals(202, emitted[1].size) // Trimmed cleanly right after FF D9!
+
+        // 4. Corrupted frame (ERR bit 0x40 set) -> must be discarded even when EOF arrives
+        assembler.feedPacket(byteArrayOf(2, 0x01, 0xFF.toByte(), 0xD8.toByte())) { b, len ->
             emitted.add(b.copyOf(len))
         }
-        assertEquals(1, emitted.size)
+        assembler.feedPacket(byteArrayOf(2, 0x43, 0xFF.toByte(), 0xD9.toByte())) { b, len ->
+            emitted.add(b.copyOf(len))
+        }
+        assertEquals(2, emitted.size)
     }
 
     @Test
