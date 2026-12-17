@@ -17,7 +17,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: BranOwl-Labs/android-usb-iso
-          path: ../android-usb-iso
+          path: _deps/android-usb-iso
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4

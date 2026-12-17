@@ -1,6 +1,7 @@
 /.gradle/
 /build/
 /lib/build/
+/_deps/
 *.iml
 .idea/
 local.properties
