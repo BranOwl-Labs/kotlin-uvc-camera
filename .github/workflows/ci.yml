@@ -1,0 +1,42 @@
+name: Build & Unit Test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check out sibling android-usb-iso
+        uses: actions/checkout@v4
+        with:
+          repository: BranOwl-Labs/android-usb-iso
+          path: ../android-usb-iso
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Run JVM unit tests & assemble AAR
+        run: |
+          gradle :lib:testDebugUnitTest :lib:assembleRelease --no-daemon --console=plain
+          cp lib/build/outputs/aar/lib-release.aar kotlin-uvc-camera-0.1.0.aar
+
+      - name: Upload AAR Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotlin-uvc-camera-aar
+          path: kotlin-uvc-camera-0.1.0.aar
